@@ -1,0 +1,26 @@
+{
+  "youtube": {
+    "enabled": true,
+    "title": "Video title (max 100 characters)",
+    "description": "Full YouTube description. Add your channel and social links here.",
+    "tags": ["JARVIS PRO", "Telugu", "Entertainment"],
+    "category_id": "24",
+    "default_language": "te",
+    "default_audio_language": "te",
+    "privacy_status": "public",
+    "publish_at": null,
+    "made_for_kids": false,
+    "playlist_id": null,
+    "first_comment": null
+  },
+  "instagram": {
+    "enabled": true,
+    "caption": "Instagram Reel caption. Add relevant hashtags and social links here.",
+    "share_to_feed": true,
+    "thumb_offset": 1000,
+    "cover_url": null,
+    "collaborators": [],
+    "audio_name": null,
+    "first_comment": null
+  }
+}
