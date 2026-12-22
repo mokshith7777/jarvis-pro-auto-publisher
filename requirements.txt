@@ -1,0 +1,6 @@
+google-api-python-client>=2.160.0,<3
+google-auth>=2.38.0,<3
+google-auth-httplib2>=0.2.0,<1
+google-auth-oauthlib>=1.2.1,<2
+requests>=2.32.3,<3
+Pillow>=11.1.0,<12
