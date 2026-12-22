@@ -47,7 +47,7 @@ jobs:
             fi
           done
           if (( ${#missing[@]} )); then
-            printf 'Missing required GitHub Actions secrets: %s\\n' "${missing[*]}" >&2
+            printf 'Missing required GitHub Actions secrets: %s\n' "${missing[*]}" >&2
             exit 1
           fi
           echo "Required Google and Drive configuration is present."
