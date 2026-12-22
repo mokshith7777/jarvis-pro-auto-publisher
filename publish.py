@@ -278,10 +278,11 @@ def instagram_request(method: str, url: str, *, token: str, **kwargs):
     return response.json() if response.content else {}
 
 
-def instagram_publish(video: Path, cfg: dict[str, Any], status: dict[str, Any]) -> None:
-    if not cfg.get("enabled", True) or status.get("instagram", {}).get("published"):
+def instagram_publish(video: Path, cfg: dict[str, Any], status: dict[str, Any], save_status) -> None:
+    if not cfg.get("enabled", True):
         return
 
+    ig_state = status.setdefault("instagram", {})
     token = required_env("IG_ACCESS_TOKEN")
     user_id = required_env("IG_USER_ID")
     caption = str(cfg.get("caption", ""))
@@ -290,84 +291,90 @@ def instagram_publish(video: Path, cfg: dict[str, Any], status: dict[str, Any]) 
     if not video.is_file() or video.stat().st_size == 0:
         raise ValueError("Instagram video file is missing or empty")
 
-    create_payload: dict[str, Any] = {
-        "media_type": "REELS",
-        "caption": caption,
-        "share_to_feed": str(bool(cfg.get("share_to_feed", True))).lower(),
-        "upload_type": "resumable",
-    }
-    if cfg.get("thumb_offset") is not None:
-        create_payload["thumb_offset"] = int(cfg["thumb_offset"])
-    if cfg.get("cover_url"):
-        create_payload["cover_url"] = cfg["cover_url"]
-    if cfg.get("collaborators"):
-        if len(cfg["collaborators"]) > 3:
-            raise ValueError("Instagram supports at most 3 collaborator usernames here")
-        create_payload["collaborators"] = json.dumps(cfg["collaborators"])
-    if cfg.get("audio_name"):
-        create_payload["audio_name"] = cfg["audio_name"]
+    if not ig_state.get("published"):
+        create_payload: dict[str, Any] = {
+            "media_type": "REELS",
+            "caption": caption,
+            "share_to_feed": str(bool(cfg.get("share_to_feed", True))).lower(),
+            "upload_type": "resumable",
+        }
+        if cfg.get("thumb_offset") is not None:
+            create_payload["thumb_offset"] = int(cfg["thumb_offset"])
+        if cfg.get("cover_url"):
+            create_payload["cover_url"] = cfg["cover_url"]
+        if cfg.get("collaborators"):
+            if len(cfg["collaborators"]) > 3:
+                raise ValueError("Instagram supports at most 3 collaborator usernames here")
+            create_payload["collaborators"] = json.dumps(cfg["collaborators"])
+        if cfg.get("audio_name"):
+            create_payload["audio_name"] = cfg["audio_name"]
 
-    created = instagram_request(
-        "POST", f"{GRAPH}/{user_id}/media", token=token, data=create_payload
-    )
-    container_id = created.get("id")
-    if not container_id:
-        raise RuntimeError(f"Instagram did not return a container ID: {created}")
-
-    file_size = video.stat().st_size
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "video/mp4",
-        "X-Goog-Upload-Protocol": "raw",
-        "X-Goog-Upload-Command": "upload, finalize",
-        "X-Goog-Upload-Offset": "0",
-        "X-Goog-Upload-File-Name": video.name,
-        "X-Goog-Upload-File-Size": str(file_size),
-    }
-    with video.open("rb") as stream:
-        upload = requests.post(
-            f"{RUPLOAD}/{container_id}", headers=headers, data=stream,
-            timeout=(30, 900),
+        created = instagram_request(
+            "POST", f"{GRAPH}/{user_id}/media", token=token, data=create_payload
         )
-    upload.raise_for_status()
+        container_id = created.get("id")
+        if not container_id:
+            raise RuntimeError(f"Instagram did not return a container ID: {created}")
+        ig_state["container_id"] = container_id
+        save_status()
 
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
-        result = instagram_request(
-            "GET", f"{GRAPH}/{container_id}", token=token,
-            params={"fields": "status_code,status"},
-        )
-        state = result.get("status_code")
-        if state == "FINISHED":
-            break
-        if state in {"ERROR", "EXPIRED"}:
-            raise RuntimeError(f"Instagram container {container_id} ended with {state}: {result}")
-        time.sleep(15)
-    else:
-        raise TimeoutError(f"Instagram container {container_id} did not finish within 10 minutes")
-
-    published = instagram_request(
-        "POST", f"{GRAPH}/{user_id}/media_publish", token=token,
-        data={"creation_id": container_id},
-    )
-    media_id = published.get("id")
-    if not media_id:
-        raise RuntimeError(f"Instagram publish returned no media ID: {published}")
-
-    status.setdefault("instagram", {}).update(
-        {"published": True, "media_id": media_id, "container_id": container_id}
-    )
-    LOG.info("Instagram Reel published. Media ID: %s", media_id)
-
-    first_comment = cfg.get("first_comment")
-    if first_comment:
-        try:
-            instagram_request(
-                "POST", f"{GRAPH}/{media_id}/comments", token=token,
-                data={"message": str(first_comment)},
+        file_size = video.stat().st_size
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "video/mp4",
+            "X-Goog-Upload-Protocol": "raw",
+            "X-Goog-Upload-Command": "upload, finalize",
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-File-Name": video.name,
+            "X-Goog-Upload-File-Size": str(file_size),
+        }
+        with video.open("rb") as stream:
+            upload = retry(
+                lambda: requests.post(
+                    f"{RUPLOAD}/{container_id}", headers=headers, data=stream,
+                    timeout=(30, 900),
+                ),
+                label="Instagram resumable upload",
             )
-        except Exception:
-            LOG.exception("Reel published, but first comment failed; it will not be reposted.")
+        upload.raise_for_status()
+
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            result = instagram_request(
+                "GET", f"{GRAPH}/{container_id}", token=token,
+                params={"fields": "status_code,status"},
+            )
+            state = result.get("status_code")
+            if state == "FINISHED":
+                break
+            if state in {"ERROR", "EXPIRED"}:
+                raise RuntimeError(f"Instagram container {container_id} ended with {state}: {result}")
+            time.sleep(15)
+        else:
+            raise TimeoutError(f"Instagram container {container_id} did not finish within 10 minutes")
+
+        published = instagram_request(
+            "POST", f"{GRAPH}/{user_id}/media_publish", token=token,
+            data={"creation_id": container_id},
+        )
+        media_id = published.get("id")
+        if not media_id:
+            raise RuntimeError(f"Instagram publish returned no media ID: {published}")
+        ig_state.update({"published": True, "media_id": media_id})
+        save_status()
+        LOG.info("Instagram Reel published. Media ID: %s", media_id)
+
+    media_id = ig_state.get("media_id")
+    if not media_id:
+        raise RuntimeError("Instagram status says published but media_id is missing")
+    first_comment = cfg.get("first_comment")
+    if first_comment and not ig_state.get("comment_posted"):
+        instagram_request(
+            "POST", f"{GRAPH}/{media_id}/comments", token=token,
+            data={"message": str(first_comment)},
+        )
+        ig_state["comment_posted"] = True
+        save_status()
 
 
 def process_drop(drive, youtube, drop: dict[str, Any], queue_folder: str, done_folder: str) -> bool:
@@ -417,8 +424,7 @@ def process_drop(drive, youtube, drop: dict[str, Any], queue_folder: str, done_f
             if metadata.get("youtube", {}).get("enabled", True):
                 youtube_publish(youtube, video_path, thumbnail_path, metadata, status, save_status)
             if metadata.get("instagram", {}).get("enabled", True):
-                instagram_publish(video_path, metadata.get("instagram", {}), status)
-                save_status()
+                instagram_publish(video_path, metadata.get("instagram", {}), status, save_status)
             yt_done = not metadata.get("youtube", {}).get("enabled", True) or status.get("youtube", {}).get("published")
             ig_done = not metadata.get("instagram", {}).get("enabled", True) or status.get("instagram", {}).get("published")
             if yt_done and ig_done:
