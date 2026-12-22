@@ -328,14 +328,14 @@ def instagram_publish(video: Path, cfg: dict[str, Any], status: dict[str, Any], 
             "X-Goog-Upload-File-Name": video.name,
             "X-Goog-Upload-File-Size": str(file_size),
         }
-        with video.open("rb") as stream:
-            upload = retry(
-                lambda: requests.post(
+        def send_instagram_upload():
+            with video.open("rb") as stream:
+                return requests.post(
                     f"{RUPLOAD}/{container_id}", headers=headers, data=stream,
                     timeout=(30, 900),
-                ),
-                label="Instagram resumable upload",
-            )
+                )
+
+        upload = retry(send_instagram_upload, label="Instagram resumable upload")
         upload.raise_for_status()
 
         deadline = time.monotonic() + 600
