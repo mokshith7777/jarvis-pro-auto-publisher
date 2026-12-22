@@ -1,0 +1,23 @@
+# OAuth credentials and local secrets
+client_secret*.json
+token.json
+.env
+.env.*
+*.pem
+*.key
+
+# Local media and runtime state
+downloads/
+tmp/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.jpg
+*.jpeg
+*.png
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
