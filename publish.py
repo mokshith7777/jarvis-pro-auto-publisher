@@ -90,14 +90,13 @@ def drive_service(credentials):
 
 
 def list_children(drive, folder_id: str) -> list[dict[str, Any]]:
-    result = drive.files().list(
+    request = drive.files().list(
         q=f"'{folder_id}' in parents and trashed=false",
         fields=DRIVE_FIELDS,
         pageSize=1000,
         orderBy="createdTime",
         supportsAllDrives=True,
         includeItemsFromAllDrives=True,
-        pageToken=None,
     )
     files: list[dict[str, Any]] = []
     while True:
