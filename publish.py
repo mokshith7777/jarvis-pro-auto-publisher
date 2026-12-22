@@ -138,14 +138,14 @@ def upload_json(drive, folder_id: str, filename: str, data: dict[str, Any],
     if existing_id:
         updated = drive.files().update(
             fileId=existing_id, media_body=media, supportsAllDrives=True
-        ).execute()
+        ).execute(num_retries=5)
         return updated["id"]
     created = drive.files().create(
         body={"name": filename, "mimeType": "application/json", "parents": [folder_id]},
         media_body=media,
         fields="id",
         supportsAllDrives=True,
-    ).execute()
+    ).execute(num_retries=5)
     return created["id"]
 
 
@@ -220,16 +220,12 @@ def youtube_publish(youtube, video: Path, thumbnail: Path | None,
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
         response = None
         while response is None:
-            try:
-                progress, response = request.next_chunk(num_retries=5)
-                if progress:
-                    LOG.info("YouTube upload %.1f%%", progress.progress() * 100)
-            except HttpError as exc:
-                if exc.resp.status not in TRANSIENT_HTTP:
-                    raise
-                raise RuntimeError(
-                    f"Transient YouTube upload error; rerun workflow to retry: {exc}"
-                ) from exc
+            progress, response = retry(
+                lambda: request.next_chunk(num_retries=5),
+                label="YouTube resumable upload chunk",
+            )
+            if progress:
+                LOG.info("YouTube upload %.1f%%", progress.progress() * 100)
         yt_state.update({"published": True, "video_id": response["id"]})
         save_status()
         LOG.info("YouTube video published: https://youtu.be/%s", response["id"])
@@ -432,7 +428,7 @@ def process_drop(drive, youtube, drop: dict[str, Any], queue_folder: str, done_f
                     fileId=folder_id, addParents=done_folder,
                     removeParents=queue_folder,
                     supportsAllDrives=True, fields="id,parents",
-                ).execute()
+                ).execute(num_retries=5)
                 LOG.info("Drop moved to Done: %s", drop["name"])
                 return True
         except Exception:
