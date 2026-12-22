@@ -59,6 +59,14 @@ def retry(operation, *, attempts: int = 5, label: str = "operation"):
             LOG.warning("%s HTTP %s (attempt %s/%s); retrying in %.1fs",
                         label, status, attempt, attempts, delay)
             time.sleep(delay)
+        except HttpError as exc:
+            status = int(getattr(exc.resp, "status", 0) or 0)
+            if status not in TRANSIENT_HTTP or attempt == attempts:
+                raise
+            delay = min(60, 2 ** attempt) + random.random()
+            LOG.warning("%s Google API HTTP %s (attempt %s/%s); retrying in %.1fs",
+                        label, status, attempt, attempts, delay)
+            time.sleep(delay)
     raise RuntimeError(f"{label} failed after retries")
 
 
@@ -69,11 +77,9 @@ def google_credentials() -> Credentials:
         token_uri="https://oauth2.googleapis.com/token",
         client_id=required_env("GOOGLE_CLIENT_ID"),
         client_secret=required_env("GOOGLE_CLIENT_SECRET"),
-        scopes=[
-            "https://www.googleapis.com/auth/drive",
-            "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.force-ssl",
-        ],
+        # Do not send a new scope parameter during refresh. Google refresh tokens
+        # are bound to the grant created during consent; asking for a different
+        # scope set here can produce invalid_scope before Drive is contacted.
     )
     credentials.refresh(Request())
     return credentials
@@ -91,8 +97,24 @@ def list_children(drive, folder_id: str) -> list[dict[str, Any]]:
         orderBy="createdTime",
         supportsAllDrives=True,
         includeItemsFromAllDrives=True,
-    ).execute()
-    return result.get("files", [])
+        pageToken=None,
+    )
+    files: list[dict[str, Any]] = []
+    while True:
+        result = request.execute(num_retries=5)
+        files.extend(result.get("files", []))
+        token = result.get("nextPageToken")
+        if not token:
+            return files
+        request = drive.files().list(
+            q=f"'{folder_id}' in parents and trashed=false",
+            fields=DRIVE_FIELDS,
+            pageSize=1000,
+            orderBy="createdTime",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+            pageToken=token,
+        )
 
 
 def find_named(children: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -153,18 +175,23 @@ def normalize_thumbnail(source: Path, destination: Path) -> None:
 
 
 def youtube_publish(youtube, video: Path, thumbnail: Path | None,
-                    metadata: dict[str, Any], status: dict[str, Any]) -> None:
+                    metadata: dict[str, Any], status: dict[str, Any], save_status) -> None:
     cfg = metadata.get("youtube", {})
-    if not cfg.get("enabled", True) or status.get("youtube", {}).get("published"):
+    if not cfg.get("enabled", True):
         return
 
+    yt_state = status.setdefault("youtube", {})
     title = str(cfg.get("title", "")).strip()
     description = str(cfg.get("description", ""))
-    if not title or len(title) > 100:
-        raise ValueError("YouTube title is required and must be <= 100 characters")
-    if len(description) > 5000:
-        raise ValueError("YouTube description exceeds 5000 characters")
-    privacy = cfg.get("privacy_status") or os.getenv("YOUTUBE_DEFAULT_PRIVACY", "public")
+    if not yt_state.get("published"):
+        if not title or len(title) > 100:
+            raise ValueError("YouTube title is required and must be <= 100 characters")
+        if len(description) > 5000:
+            raise ValueError("YouTube description exceeds 5000 characters")
+    default_privacy = os.getenv("YOUTUBE_DEFAULT_PRIVACY", "").strip() or "public"
+    privacy = str(cfg.get("privacy_status") or default_privacy).strip().lower()
+    if privacy not in {"private", "unlisted", "public"}:
+        raise ValueError("YouTube privacy_status must be private, unlisted, or public")
     publish_at = cfg.get("publish_at")
     if publish_at:
         privacy = "private"
@@ -188,46 +215,58 @@ def youtube_publish(youtube, video: Path, thumbnail: Path | None,
     if publish_at:
         body["status"]["publishAt"] = publish_at
 
-    media = MediaFileUpload(str(video), mimetype="video/mp4", chunksize=8 * 1024 * 1024,
-                            resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        try:
-            progress, response = request.next_chunk(num_retries=5)
-            if progress:
-                LOG.info("YouTube upload %.1f%%", progress.progress() * 100)
-        except HttpError as exc:
-            if exc.resp.status not in TRANSIENT_HTTP:
-                raise
-            raise RuntimeError(f"Transient YouTube upload error; rerun workflow to retry: {exc}") from exc
+    if not yt_state.get("published"):
+        media = MediaFileUpload(str(video), mimetype="video/mp4", chunksize=8 * 1024 * 1024,
+                                resumable=True)
+        request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+        response = None
+        while response is None:
+            try:
+                progress, response = request.next_chunk(num_retries=5)
+                if progress:
+                    LOG.info("YouTube upload %.1f%%", progress.progress() * 100)
+            except HttpError as exc:
+                if exc.resp.status not in TRANSIENT_HTTP:
+                    raise
+                raise RuntimeError(
+                    f"Transient YouTube upload error; rerun workflow to retry: {exc}"
+                ) from exc
+        yt_state.update({"published": True, "video_id": response["id"]})
+        save_status()
+        LOG.info("YouTube video published: https://youtu.be/%s", response["id"])
 
-    video_id = response["id"]
-    status.setdefault("youtube", {}).update({"published": True, "video_id": video_id})
-    LOG.info("YouTube video published: https://youtu.be/%s", video_id)
+    video_id = yt_state.get("video_id")
+    if not video_id:
+        raise RuntimeError("YouTube status says published but video_id is missing")
 
-    if thumbnail:
-        youtube.thumbnails().set(
+    if thumbnail and not yt_state.get("thumbnail_uploaded"):
+        retry(lambda: youtube.thumbnails().set(
             videoId=video_id,
             media_body=MediaFileUpload(str(thumbnail), mimetype="image/jpeg")
-        ).execute()
+        ).execute(num_retries=5), label="YouTube thumbnail")
+        yt_state["thumbnail_uploaded"] = True
+        save_status()
 
     playlist_id = cfg.get("playlist_id")
-    if playlist_id:
-        youtube.playlistItems().insert(
+    if playlist_id and not yt_state.get("playlist_added"):
+        retry(lambda: youtube.playlistItems().insert(
             part="snippet",
             body={"snippet": {"playlistId": playlist_id,
                               "resourceId": {"kind": "youtube#video", "videoId": video_id}}},
-        ).execute()
+        ).execute(num_retries=5), label="YouTube playlist add")
+        yt_state["playlist_added"] = True
+        save_status()
 
     comment = cfg.get("first_comment")
-    if comment:
-        youtube.commentThreads().insert(
+    if comment and not yt_state.get("comment_posted"):
+        retry(lambda: youtube.commentThreads().insert(
             part="snippet",
             body={"snippet": {"videoId": video_id, "topLevelComment": {
                 "snippet": {"textOriginal": str(comment)}
             }}},
-        ).execute()
+        ).execute(num_retries=5), label="YouTube first comment")
+        yt_state["comment_posted"] = True
+        save_status()
 
 
 def instagram_request(method: str, url: str, *, token: str, **kwargs):
@@ -332,7 +371,7 @@ def instagram_publish(video: Path, cfg: dict[str, Any], status: dict[str, Any]) 
             LOG.exception("Reel published, but first comment failed; it will not be reposted.")
 
 
-def process_drop(drive, youtube, drop: dict[str, Any], done_folder: str) -> bool:
+def process_drop(drive, youtube, drop: dict[str, Any], queue_folder: str, done_folder: str) -> bool:
     folder_id = drop["id"]
     children = list_children(drive, folder_id)
     video_item = find_named(children, "video.mp4")
@@ -365,33 +404,34 @@ def process_drop(drive, youtube, drop: dict[str, Any], done_folder: str) -> bool
             thumbnail_path = root / "thumbnail-upload.jpg"
             normalize_thumbnail(original, thumbnail_path)
 
+        def save_status() -> None:
+            nonlocal status_item
+            status_id = upload_json(
+                drive, folder_id, "status.json", status,
+                status_item["id"] if status_item else None,
+            )
+            status_item = {"id": status_id, "name": "status.json"}
+
+        # Create status.json before platform work so a failed first attempt is visible.
+        save_status()
         try:
             if metadata.get("youtube", {}).get("enabled", True):
-                youtube_publish(youtube, video_path, thumbnail_path, metadata, status)
-                upload_json(drive, folder_id, "status.json", status,
-                            status_item["id"] if status_item else None)
-                if not status_item:
-                    status_item = find_named(list_children(drive, folder_id), "status.json")
+                youtube_publish(youtube, video_path, thumbnail_path, metadata, status, save_status)
             if metadata.get("instagram", {}).get("enabled", True):
                 instagram_publish(video_path, metadata.get("instagram", {}), status)
-                upload_json(drive, folder_id, "status.json", status,
-                            status_item["id"] if status_item else None)
-                if not status_item:
-                    refreshed = list_children(drive, folder_id)
-                    status_item = find_named(refreshed, "status.json")
+                save_status()
             yt_done = not metadata.get("youtube", {}).get("enabled", True) or status.get("youtube", {}).get("published")
             ig_done = not metadata.get("instagram", {}).get("enabled", True) or status.get("instagram", {}).get("published")
             if yt_done and ig_done:
                 drive.files().update(
                     fileId=folder_id, addParents=done_folder,
-                    removeParents=required_env("DRIVE_QUEUE_FOLDER_ID"),
+                    removeParents=queue_folder,
                     supportsAllDrives=True, fields="id,parents",
                 ).execute()
                 LOG.info("Drop moved to Done: %s", drop["name"])
                 return True
         except Exception:
-            upload_json(drive, folder_id, "status.json", status,
-                        status_item["id"] if status_item else None)
+            save_status()
             raise
     return False
 
@@ -401,18 +441,19 @@ def main() -> int:
         level=os.getenv("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    # Validate all required configuration before making OAuth/API calls.
+    queue_id = required_env("DRIVE_QUEUE_FOLDER_ID")
+    done_id = required_env("DRIVE_DONE_FOLDER_ID")
     credentials = google_credentials()
     drive = drive_service(credentials)
     youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
-    queue_id = required_env("DRIVE_QUEUE_FOLDER_ID")
-    done_id = required_env("DRIVE_DONE_FOLDER_ID")
 
     drops = [item for item in list_children(drive, queue_id) if item["mimeType"] == "application/vnd.google-apps.folder"]
     LOG.info("Found %d queued drop folder(s)", len(drops))
     failures = 0
     for drop in drops:
         try:
-            process_drop(drive, youtube, drop, done_id)
+            process_drop(drive, youtube, drop, queue_id, done_id)
         except Exception:
             failures += 1
             LOG.exception("Failed processing drop: %s", drop["name"])
