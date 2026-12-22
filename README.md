@@ -117,7 +117,12 @@ The workflow never stores API credentials in the repository. Do not add tokens t
 
 ## Troubleshooting
 
-- **Google invalid_scope:** the refresh token's original consent grant may not include the Drive and YouTube scopes required by this worker, or the token may have been generated with a different OAuth client. Re-authorize all three exact scopes with the same OAuth client ID/secret that the workflow uses, then replace `GOOGLE_REFRESH_TOKEN`. The worker deliberately does not request a new scope set during refresh.
+- **Google invalid_scope:** the refresh token was minted with an incompatible or incomplete scope grant, or with a different OAuth client. Code cannot expand an existing refresh token's permissions.
+- **Google 403 / insufficient authentication scopes (Drive Queue preflight):** this is the confirmed failure seen in run 51039944902. Generate a NEW refresh token by running `python generate_refresh_token.py` locally with the intended OAuth Desktop client. The helper requests these exact scopes:
+  - `https://www.googleapis.com/auth/drive` (list/download Queue files, write status.json, move completed folders)
+  - `https://www.googleapis.com/auth/youtube.upload` (upload videos)
+  - `https://www.googleapis.com/auth/youtube.force-ssl` (YouTube channel/comment operations)
+  Then replace the existing GitHub Actions secret named exactly `GOOGLE_REFRESH_TOKEN` with the newly generated value. Keep `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` paired with the same OAuth client used to generate it. Never paste credentials into chat or commit them. Re-run the workflow only after updating the secret.
 - **Google invalid_grant:** refresh token may be revoked, expired, or generated with the wrong OAuth client. Generate a fresh token and update the secret.
 - **YouTube quotaExceeded:** wait for quota reset or request more quota in Google Cloud.
 - **Instagram OAuth errors:** verify token validity, account type, app permissions, user ID and app review status.
