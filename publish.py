@@ -449,7 +449,27 @@ def main() -> int:
     drive = drive_service(credentials)
     youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
 
-    drops = [item for item in list_children(drive, queue_id) if item["mimeType"] == "application/vnd.google-apps.folder"]
+    try:
+        drops = [
+            item for item in list_children(drive, queue_id)
+            if item["mimeType"] == "application/vnd.google-apps.folder"
+        ]
+    except HttpError as exc:
+        status_code = int(getattr(exc.resp, "status", 0) or 0)
+        detail = (getattr(exc, "content", b"") or b"").decode("utf-8", errors="replace").lower()
+        if status_code == 403 and (
+            "insufficient authentication scopes" in detail
+            or "insufficientpermissions" in detail
+        ):
+            raise RuntimeError(
+                "Google OAuth token is valid but lacks the Google Drive scope required "
+                "to read the Queue folder. Generate a NEW refresh token using "
+                "generate_refresh_token.py with the exact scopes listed there, then "
+                "replace the GOOGLE_REFRESH_TOKEN GitHub Actions secret. Do not change "
+                "the Queue folder ID or retry this same token; code changes cannot add "
+                "OAuth permissions to an existing refresh token."
+            ) from exc
+        raise
     LOG.info("Found %d queued drop folder(s)", len(drops))
     failures = 0
     for drop in drops:
