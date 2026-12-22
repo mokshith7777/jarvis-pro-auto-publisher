@@ -36,5 +36,21 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Validate required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for key in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN DRIVE_QUEUE_FOLDER_ID DRIVE_DONE_FOLDER_ID; do
+            if [[ -z "${!key:-}" ]]; then
+              missing+=("$key")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            printf 'Missing required GitHub Actions secrets: %s\\n' "${missing[*]}" >&2
+            exit 1
+          fi
+          echo "Required Google and Drive configuration is present."
+
       - name: Publish queued drops
         run: python publish.py
