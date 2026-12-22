@@ -9,7 +9,6 @@ Copy the printed values into GitHub Actions secrets. Never commit the JSON file.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from google_auth_oauthlib.flow import InstalledAppFlow
