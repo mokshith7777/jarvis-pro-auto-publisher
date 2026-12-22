@@ -370,6 +370,8 @@ def process_drop(drive, youtube, drop: dict[str, Any], done_folder: str) -> bool
                 youtube_publish(youtube, video_path, thumbnail_path, metadata, status)
                 upload_json(drive, folder_id, "status.json", status,
                             status_item["id"] if status_item else None)
+                if not status_item:
+                    status_item = find_named(list_children(drive, folder_id), "status.json")
             if metadata.get("instagram", {}).get("enabled", True):
                 instagram_publish(video_path, metadata.get("instagram", {}), status)
                 upload_json(drive, folder_id, "status.json", status,
