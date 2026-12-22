@@ -52,5 +52,8 @@ jobs:
           fi
           echo "Required Google and Drive configuration is present."
 
+      - name: Compile Python sources
+        run: python -m compileall -q publish.py generate_refresh_token.py
+
       - name: Publish queued drops
         run: python publish.py
